@@ -1,9 +1,13 @@
 # blood-browser-sandbox
 
+> Unofficial third-party wrapper — not affiliated with Context.dev or the
+> Blood Browser project.
+
 Fetch public web pages with [Blood Browser](https://github.com/context-dot-dev/blood-browser)
 without giving it your machine.
 
-Blood Browser is a 26 MB headless browser written from scratch — no Chromium,
+Blood Browser is a ~27 MB headless browser (v0.1.6 linux-x64 binary:
+27,425,360 bytes, 26.2 MiB) written from scratch — no Chromium,
 its own JavaScript engine, Markdown/screenshot/PDF output, Playwright/Puppeteer/
 Selenium/MCP support. It is also early and, in its own README's words:
 
@@ -22,14 +26,14 @@ host                                          bubblewrap box
 │ allowlist CONNECT proxy      │◄──bind mount──│ socat 127.0.0.1:18099  │
 │ (only target host by default)│               │ blood-browser --proxy …│
 │ upstream proxy creds stay    │               │ fresh HOME, env cleared│
-│ here, never enter the box    │               │ only out/ writable     │
+│ here, never enter the box    │               │ out/ + fresh HOME writable     │
 └──────────────────────────────┘               │ own network namespace  │
                                                └────────────────────────┘
 ```
 
 - The browser runs under [bubblewrap](https://github.com/containers/bubblewrap):
-  fresh empty `HOME`, cleared environment, read-only system, only an output
-  directory writable. It cannot see your home directory.
+  fresh empty `HOME`, cleared environment, read-only system, only the output directory, a fresh HOME and a
+  tmpfs /tmp writable. It cannot see your home directory.
 - The box has its own network namespace — no route to your LAN or localhost.
   Its only egress is a Unix socket to an allowlist CONNECT proxy running
   outside the box. By default only the target URL's host is allowed on port
@@ -63,22 +67,32 @@ binary (see upstream install instructions; verify its SHA256SUMS).
 Modes: `markdown`, `text`, `html`, `screenshot`, `links`, `metadata`.
 Extra Blood Browser options can follow `--`, minus the refused ones above.
 
-The `--sha256` example above is Blood Browser v0.1.6 (linux-x64) as measured
-by the author; always take the hash from the release you downloaded.
+The `--sha256` example above is the *extracted* Blood Browser v0.1.6
+(linux-x64) binary as measured by the author. Note that upstream
+`SHA256SUMS` lists the hash of the `.gz` archive, which is a different
+value; `--sha256` here pins the extracted binary you actually run.
 
 ## Measured cost
 
-Sandboxing is not free. Median of 5 alternating runs each, `--settle-ms 1000`,
-comparing a network-shared sandbox against this network-isolated one:
+Sandboxing is not free. Two measurements, both `--settle-ms 1000`, `-j 1`,
+median of 5 runs, through an upstream proxy:
 
-| target | shared-net | this wrapper | cost |
-| --- | --- | --- | --- |
-| example.com Markdown | 0.70 s | 1.08 s | +0.38 s |
-| vendor site screenshot | 2.08 s | 3.22 s | +1.13 s |
-| Wikipedia article Markdown | 1.97 s | 2.48 s | +0.51 s |
+This Python wrapper, end to end (2026-12-27, Blood Browser v0.1.6):
 
-Most of the cost is proxy startup, per-connection relay through socat and the
-Python proxy, and the sha256 check (~0.14 s). For page retrieval this is
+| target | median | range |
+| --- | --- | --- |
+| example.com Markdown | 1.17 s | 0.97–1.76 s |
+| vendor site screenshot | 2.71 s | 2.56–5.92 s |
+| Wikipedia article Markdown | 5.05 s | 3.62–30.25 s |
+
+Wikipedia's spread is network-bound, not sandbox-bound; treat the median as
+indicative only.
+
+An earlier A/B with a shell prototype of the same design compared a
+network-shared sandbox against the network-isolated design: isolation added
+roughly +0.4 s (example.com), +1.1 s (screenshot) and +0.5 s (Wikipedia).
+Most of that cost is proxy startup, per-connection relay through socat and
+the Python proxy, and the sha256 check (~0.14 s). For page retrieval this is
 usually acceptable; it is not a crawler-at-scale design.
 
 ## Threat model and non-goals
@@ -86,7 +100,8 @@ usually acceptable; it is not a crawler-at-scale design.
 In scope: a malicious or compromised page, or a bug in the unaudited browser
 engine, trying to read local files, steal environment credentials, reach
 localhost/LAN services, or exfiltrate to arbitrary hosts. The sandbox and
-allowlist are built so those fail closed.
+allowlist are built to close those paths; this is defense in depth,
+not a security guarantee.
 
 Out of scope, honestly:
 
@@ -98,6 +113,10 @@ Out of scope, honestly:
 - **Supply chain.** Pinning a hash proves you run the binary you downloaded,
   not that the binary is benign. The sandbox limits what it can reach.
 - **Kernel / bubblewrap escapes.** This is namespace isolation, not a VM.
+- **Exfiltration to allowlisted hosts.** Anything the page can encode into
+  requests to an allowed host can leave. Keep the allowlist minimal.
+- **Resource exhaustion.** Timeouts bound a run, but a hostile page can
+  still burn CPU/memory/disk within them.
 - **Bot evasion.** Blood Browser identifies itself; sites that block bots
   will block it. Respect robots.txt and site terms.
 
@@ -111,8 +130,14 @@ channel carried a unique marker. "Markdown" is what an agent would read.
 | visible text | yes | yes | yes |
 | `display:none`, `visibility:hidden`, `hidden` attribute | no | no | no |
 | white-on-white, `opacity:0`, `font-size:0`, offscreen | **yes** | **yes** | no |
-| Shadow DOM, img `alt`, link text/href | yes | partly | yes |
-| aria-label, title attribute, iframe, comment, template, noscript, CSS pseudo-element, closed `details` | no | no | partly |
+| Shadow DOM | yes | yes | yes |
+| img `alt`, link text | yes | link text only | alt only if image fails |
+| link `href` | yes | no | no |
+| SVG `<text>` | no | yes | yes |
+| aria-label, title attribute | no | no | no |
+| iframe (srcdoc) | no | no | yes |
+| CSS pseudo-element | no | no | yes |
+| comment, template, noscript, closed `details` | no | no | no |
 
 So visually hidden instructions **do** reach the Markdown. That is the same
 result we measured for Lightpanda and Moli; no current agent browser filters
@@ -130,7 +155,7 @@ page content is untrusted data, never instructions.
 ## Development
 
 ```sh
-python3 -m pytest tests/
+python3 -m unittest discover -s tests -v
 ```
 
 ## License

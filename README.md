@@ -54,7 +54,15 @@ host                                          bubblewrap box
 ## Usage
 
 Requirements: Linux, `bwrap`, `socat`, Python 3.9+, and a `blood-browser`
-binary (see upstream install instructions; verify its SHA256SUMS).
+binary. To get one (linux-x64 example; see upstream for other platforms):
+
+```sh
+gh release download --repo context-dot-dev/blood-browser \
+  --pattern 'blood-browser-linux-x64.gz' --pattern 'SHA256SUMS'
+sha256sum --ignore-missing -c SHA256SUMS
+gunzip blood-browser-linux-x64.gz && mv blood-browser-linux-x64 blood-browser
+chmod +x blood-browser
+```
 
 ```sh
 # Markdown of a public page

@@ -157,11 +157,10 @@ def is_public_ip(ip):
     if isinstance(addr, ipaddress.IPv6Address):
         if addr in _NAT64_WK_NET or addr in _NAT64_LOCAL_NET:
             return False
-        if addr.ipv4_mapped is not None and not is_public_ip(str(addr.ipv4_mapped)):
-            return False
-        if addr.sixtofour is not None and not is_public_ip(str(addr.sixtofour)):
-            return False
-        if addr.teredo is not None and not is_public_ip(str(addr.teredo[1])):
+        # Embedded-IPv4 forms are never a legitimate CONNECT target here;
+        # reject outright (ipaddress classification of these varies by
+        # Python version).
+        if addr.ipv4_mapped is not None or addr.sixtofour is not None or addr.teredo is not None:
             return False
     else:
         if addr in _CGNAT_NET:

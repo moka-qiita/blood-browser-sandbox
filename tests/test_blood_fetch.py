@@ -486,7 +486,17 @@ class TestWrapperExtras(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main(["markdown", "https://example.com", "-o", "o.md", "--", "--cookie", "a=b"])
 
-@unittest.skipUnless(shutil.which("bwrap") and shutil.which("socat"), "bwrap/socat required")
+def _bwrap_usable():
+    if not (shutil.which("bwrap") and shutil.which("socat")):
+        return False
+    import subprocess
+    return subprocess.run(
+        ["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr",
+         "--symlink", "usr/bin", "/bin", "/bin/true"],
+        capture_output=True).returncode == 0
+
+
+@unittest.skipUnless(_bwrap_usable(), "usable bwrap/socat required")
 class TestEndToEnd(unittest.TestCase):
     def test_mock_binary_in_box(self):
         tmp = tempfile.mkdtemp()

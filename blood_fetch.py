@@ -3,79 +3,249 @@
 
 Blood Browser (https://github.com/context-dot-dev/blood-browser) is a small
 headless browser that has not had a security audit; its README says not to
-open untrusted pages on a machine with secrets. This sandbox wrapper is the harness-side guardrail
-for using it for public-page retrieval anyway:
+open untrusted pages on a machine with secrets. This sandbox wrapper is the harness-side
+guardrail for using it for public-page retrieval anyway:
 
 - The browser runs in a bubblewrap box: fresh empty HOME, cleared
-  environment, only an output directory writable, no host filesystem.
+  environment, only the output directory, a fresh HOME and a size-capped tmpfs writable, no host filesystem.
 - The box has its own network namespace. Its only egress is a Unix socket
   bind-mounted in, served by an allowlist CONNECT proxy that stays outside
   the box. By default only the target URL's host is allowed.
-- If an upstream proxy is configured (https_proxy), its credentials are
-  added by the outside proxy and never enter the box.
-- https only, no userinfo, no IP-literal hosts, no cookies/headers/insecure
-  flags. Output is checked for symlinks and never followed.
+- If an http:// upstream proxy is configured (https_proxy), its credentials
+  are added by the outside proxy and never enter the box. https:// upstream
+  proxies are rejected fail-closed.
+- https only, no userinfo, no IP-literal hosts, allowlisted display/format
+  flags only. Output symlinks are never followed and output/tmpfs/process
+  resources are bounded.
 
 This does not make Blood Browser audited or safe for authenticated use.
 See README.md for the threat model and non-goals.
 """
 import argparse
 import base64
+import collections
 import hashlib
 import ipaddress
 import os
+import re
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 MODES = ("markdown", "text", "html", "screenshot", "links", "metadata")
-FORBIDDEN_EXTRA = (
-    "--cookie", "-b", "--header", "-H", "--insecure", "--proxy",
-    "-A", "--user-agent", "--script", "--actions", "--spec",
+# Verified against upstream Blood Browser v0.1.6 (--help across all 6 modes).
+ALLOWED_EXTRA_FLAGS = frozenset({"--full-page", "--no-js"})
+ALLOWED_EXTRA_VALUE_FLAGS = frozenset({
+    "--width", "--height", "--viewport", "--scale",
+    "--selector", "--format", "--quality",
+})
+
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_TMPFS_BYTES = 64 * 1024 * 1024
+MAX_FSIZE_BLOCKS = MAX_OUTPUT_BYTES // 512
+MAX_VMEM_KIB = 1024 * 1024  # 1 GiB (verified against Blood Browser v0.1.6)
+MAX_NOFILE = 256
+MAX_PROXY_CONNS = 16
+PROXY_HEADER_TIMEOUT = 10.0
+PROXY_LOG_MAXLEN = 200
+
+_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
 )
+_STATUS_200_RE = re.compile(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$", re.ASCII)
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WK_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
 
 
-def validate_url(url):
-    """Return the lowercase host, or raise ValueError with the reason."""
-    u = urllib.parse.urlparse(url)
-    if u.scheme != "https" or not u.hostname:
-        raise ValueError("url must be https with a host")
-    if u.username or u.password:
-        raise ValueError("url must not contain userinfo")
-    if u.port not in (None, 443):
-        raise ValueError("only port 443 is allowed")
+def validate_hostname(host):
+    """Return the lowercase RFC1123 hostname, or raise ValueError."""
+    if not isinstance(host, str) or not host or len(host) > 253 or not host.isascii():
+        raise ValueError("invalid hostname")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in host) or "\\" in host:
+        raise ValueError("hostname contains disallowed characters")
+    if host.startswith(".") or host.endswith("."):
+        raise ValueError("hostname must not have leading or trailing dot")
     try:
-        ipaddress.ip_address(u.hostname)
+        ipaddress.ip_address(host)
     except ValueError:
         pass
     else:
         raise ValueError("IP-literal hosts are not allowed")
-    return u.hostname.lower()
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        pass
+    else:
+        raise ValueError("numeric IPv4 hosts are not allowed")
+    if not _HOST_RE.fullmatch(host):
+        raise ValueError(f"invalid hostname: {host!r}")
+    return host.lower()
+
+
+def validate_url(url):
+    """Return the lowercase host, or raise ValueError with the reason."""
+    if not isinstance(url, str) or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url) or "\\" in url:
+        raise ValueError("url contains disallowed characters")
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError("url must be https with a host")
+    if "@" in u.netloc or u.username is not None or u.password is not None:
+        raise ValueError("url must not contain userinfo")
+    if u.port not in (None, 443):
+        raise ValueError("only port 443 is allowed")
+    return validate_hostname(u.hostname)
+
+
+def _validate_extra_value(flag, value):
+    if not value:
+        raise ValueError(f"missing value for option: {flag}")
+    if value.startswith("-"):
+        raise ValueError(f"option value must not start with '-': {value}")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        raise ValueError(f"control character not allowed in option value: {flag}")
+    if flag != "--selector" and any(c.isspace() for c in value):
+        raise ValueError(f"whitespace not allowed in option value: {flag}")
+
+
+def validate_extra_args(extra):
+    """Validate extra blood-browser options against the v0.1.6 display allowlist."""
+    validated = []
+    i = 0
+    while i < len(extra):
+        arg = extra[i]
+        if not arg or any(ord(c) < 0x20 or ord(c) == 0x7F for c in arg):
+            raise ValueError(f"option not allowed in sandboxed fetch: {arg!r}")
+        if arg == "--":
+            raise ValueError("extra '--' separator is not allowed")
+        if arg in ALLOWED_EXTRA_FLAGS:
+            validated.append(arg)
+            i += 1
+            continue
+        if "=" in arg:
+            flag, value = arg.split("=", 1)
+            if flag in ALLOWED_EXTRA_VALUE_FLAGS:
+                _validate_extra_value(flag, value)
+                validated.append(arg)
+                i += 1
+                continue
+            raise ValueError(f"option not allowed in sandboxed fetch: {arg}")
+        if arg in ALLOWED_EXTRA_VALUE_FLAGS:
+            if i + 1 >= len(extra):
+                raise ValueError(f"missing value for option: {arg}")
+            val = extra[i + 1]
+            _validate_extra_value(arg, val)
+            validated.extend((arg, val))
+            i += 2
+            continue
+        raise ValueError(f"option not allowed in sandboxed fetch: {arg}")
+    return validated
 
 
 def is_public_ip(ip):
     addr = ipaddress.ip_address(ip)
-    return not (
-        addr.is_private or addr.is_loopback or addr.is_link_local
-        or addr.is_multicast or addr.is_reserved or addr.is_unspecified
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr in _NAT64_WK_NET or addr in _NAT64_LOCAL_NET:
+            return False
+        if addr.ipv4_mapped is not None and not is_public_ip(str(addr.ipv4_mapped)):
+            return False
+        if addr.sixtofour is not None and not is_public_ip(str(addr.sixtofour)):
+            return False
+        if addr.teredo is not None and not is_public_ip(str(addr.teredo[1])):
+            return False
+    else:
+        if addr in _CGNAT_NET:
+            return False
+    return bool(
+        addr.is_global
+        and not (
+            addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_multicast or addr.is_reserved or addr.is_unspecified
+        )
     )
+
+
+def copy_output_safely(src_path, dst_path, max_bytes=MAX_OUTPUT_BYTES):
+    """Copy a regular output file safely without following symlinks on either end."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    src_fd = os.open(src_path, flags)
+    try:
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("output source is not a regular file")
+        if st.st_size > max_bytes:
+            raise OSError(f"output file exceeds {max_bytes} byte limit")
+        try:
+            dst_st = os.lstat(dst_path)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None:
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise OSError("refusing to overwrite destination symlink")
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise OSError("refusing to overwrite non-regular destination")
+        dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".blood-fetch-", dir=dst_dir)
+        total = 0
+        try:
+            with os.fdopen(tmp_fd, "wb") as dst_f:
+                while True:
+                    chunk = os.read(src_fd, 65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise OSError(f"output file exceeds {max_bytes} byte limit")
+                    dst_f.write(chunk)
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, dst_path)
+            return total
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(src_fd)
 
 
 class AllowlistProxy:
     """CONNECT proxy on a Unix socket; only allowlisted hosts, port 443."""
 
-    def __init__(self, sock_path, allow, upstream_url=None):
+    def __init__(self, sock_path, allow, upstream_url=None,
+                 max_conns=MAX_PROXY_CONNS, header_timeout=PROXY_HEADER_TIMEOUT):
         self.sock_path = sock_path
-        self.allow = {h.lower() for h in allow}
-        self.upstream = urllib.parse.urlparse(upstream_url) if upstream_url else None
-        self.log = []
+        self.allow = {validate_hostname(h) for h in allow}
+        self.upstream = None
+        if upstream_url:
+            u = urllib.parse.urlparse(upstream_url)
+            if u.scheme.lower() != "http" or not u.hostname:
+                raise ValueError(
+                    "only http:// upstream proxy is supported; https:// upstream proxies are rejected"
+                )
+            self.upstream = u
+        self._sem = threading.BoundedSemaphore(max_conns)
+        self.header_timeout = header_timeout
+        self._log_lock = threading.Lock()
+        self.log = collections.deque(maxlen=PROXY_LOG_MAXLEN)
+
+    def _append_log(self, msg):
+        with self._log_lock:
+            self.log.append(msg)
 
     def _connect_upstream(self, host):
+        host = validate_hostname(host)
         if self.upstream and self.upstream.hostname:
             up = socket.create_connection(
                 (self.upstream.hostname, self.upstream.port or 3128), timeout=15
@@ -98,7 +268,8 @@ class AllowlistProxy:
                 if not chunk:
                     break
                 resp += chunk
-            if b" 200" not in resp.split(b"\r\n", 1)[0]:
+            status_line = resp.split(b"\r\n", 1)[0]
+            if not _STATUS_200_RE.fullmatch(status_line):
                 up.close()
                 raise OSError("upstream proxy refused CONNECT")
             return up
@@ -137,11 +308,31 @@ class AllowlistProxy:
                 except OSError:
                     pass
 
+    def _handle_with_release(self, client):
+        try:
+            self._handle(client)
+        finally:
+            self._sem.release()
+
     def _handle(self, client):
         try:
             req = b""
+            deadline = time.monotonic() + self.header_timeout
             while b"\r\n\r\n" not in req and len(req) < 16384:
-                chunk = client.recv(4096)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._append_log("deny header-timeout")
+                    client.sendall(b"HTTP/1.1 408 Request Timeout\r\n\r\n")
+                    client.close()
+                    return
+                client.settimeout(remaining)
+                try:
+                    chunk = client.recv(4096)
+                except socket.timeout:
+                    self._append_log("deny header-timeout")
+                    client.sendall(b"HTTP/1.1 408 Request Timeout\r\n\r\n")
+                    client.close()
+                    return
                 if not chunk:
                     client.close()
                     return
@@ -151,18 +342,26 @@ class AllowlistProxy:
                 client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
                 client.close()
                 return
-            host, _, port = parts[1].rpartition(":")
-            if host.lower() not in self.allow or port != "443":
-                self.log.append(f"deny {host}:{port}")
+            raw_host, _, port = parts[1].rpartition(":")
+            try:
+                host = validate_hostname(raw_host)
+            except ValueError:
+                self._append_log("deny invalid-host")
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                client.close()
+                return
+            if host not in self.allow or port != "443":
+                self._append_log(f"deny {host}:{port}")
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 client.close()
                 return
-            self.log.append(f"allow {host}:{port}")
+            self._append_log(f"allow {host}:{port}")
             upstream = self._connect_upstream(host)
+            client.settimeout(None)
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self._relay(client, upstream)
         except OSError as e:
-            self.log.append(f"error {type(e).__name__}: {e}")
+            self._append_log(f"error {type(e).__name__}: {e}")
             try:
                 client.close()
             except OSError:
@@ -177,7 +376,20 @@ class AllowlistProxy:
         srv.listen(16)
         while True:
             client, _ = srv.accept()
-            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+            if not self._sem.acquire(blocking=False):
+                self._append_log("deny concurrency-limit")
+                try:
+                    client.sendall(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
+                except OSError:
+                    pass
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
+            threading.Thread(
+                target=self._handle_with_release, args=(client,), daemon=True
+            ).start()
 
 
 def sha256_of(path):
@@ -188,20 +400,24 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra):
+def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra, timeout=45):
+    cpu_limit = max(1, int(timeout))
     inner = (
-        "socat TCP-LISTEN:18099,bind=127.0.0.1,fork,reuseaddr "
+        f"socat TCP-LISTEN:18099,bind=127.0.0.1,fork,reuseaddr,max-children={MAX_PROXY_CONNS} "
         "UNIX-CONNECT:/proxy/proxy.sock 2>/dev/null & "
         "spid=$!; "
         "i=0; while ! socat -T1 - TCP:127.0.0.1:18099 </dev/null >/dev/null 2>&1; "
         "do i=$((i+1)); test $i -lt 30 || break; sleep 0.1; done; "
-        '/work/blood-browser "$@" --proxy http://127.0.0.1:18099 '
-        f"--settle-ms {int(settle_ms)} -j 1; "
+        'mode=$1; url=$2; out=$3; shift 3; '
+        f"(ulimit -c 0 && ulimit -f {MAX_FSIZE_BLOCKS} && ulimit -t {cpu_limit} "
+        f"&& ulimit -n {MAX_NOFILE} && ulimit -v {MAX_VMEM_KIB} && "
+        'exec /work/blood-browser "$mode" "$url" -o "$out" '
+        f'--proxy http://127.0.0.1:18099 --settle-ms {int(settle_ms)} -j 1 "$@"); '
         "rc=$?; kill $spid 2>/dev/null; exit $rc"
     )
     return [
         "bwrap",
-        "--unshare-all", "--die-with-parent", "--clearenv",
+        "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
         "--setenv", "HOME", "/home/sandbox",
         "--setenv", "PATH", "/usr/bin:/bin",
         "--setenv", "LANG", "C.UTF-8",
@@ -212,14 +428,15 @@ def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra):
         "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
         "--ro-bind", "/etc/hosts", "/etc/hosts",
         "--ro-bind", "/etc/ssl", "/etc/ssl",
-        "--tmpfs", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--tmpfs", "/proc", "--dev", "/dev",
+        "--size", str(MAX_TMPFS_BYTES), "--tmpfs", "/tmp",
         "--dir", "/work",
         "--ro-bind", binary, "/work/blood-browser",
         "--bind", os.path.join(run_dir, "out"), "/work/out",
         "--bind", os.path.join(run_dir, "home"), "/home/sandbox",
         "--bind", os.path.join(run_dir, "proxy"), "/proxy",
         "--chdir", "/work/out",
-        "/bin/sh", "-c", inner, "sh", mode, url, "-o", outfile, *extra,
+        "/bin/sh", "-c", inner, "sh", mode, url, outfile, *extra,
     ]
 
 
@@ -246,22 +463,27 @@ def main(argv=None):
     else:
         extra = []
     args = ap.parse_args(argv)
-    for a in extra:
-        if any(a == f or a.startswith(f + "=") for f in FORBIDDEN_EXTRA):
-            ap.error(f"option not allowed in sandboxed fetch: {a}")
+    try:
+        extra = validate_extra_args(extra)
+    except ValueError as e:
+        ap.error(str(e))
     if os.path.basename(args.output) != args.output or args.output.startswith("."):
         ap.error("output must be a plain filename")
     try:
         host = validate_url(args.url)
+        allow_hosts = [host] + [validate_hostname(h) for h in args.allow]
     except ValueError as e:
         ap.error(str(e))
     binary = shutil.which(args.binary) or args.binary
     if not os.path.isfile(binary):
         ap.error(f"blood-browser binary not found: {args.binary}")
     binary = os.path.abspath(binary)
-    if args.sha256 and sha256_of(binary) != args.sha256.lower():
-        print("error: binary sha256 mismatch; refusing to run", file=sys.stderr)
-        return 1
+    if args.sha256 is not None:
+        if not _SHA256_RE.fullmatch(args.sha256):
+            ap.error("--sha256 must be a 64-character hex digest")
+        if sha256_of(binary) != args.sha256.lower():
+            print("error: binary sha256 mismatch; refusing to run", file=sys.stderr)
+            return 1
     for tool in ("bwrap", "socat"):
         if not shutil.which(tool):
             ap.error(f"required tool not found: {tool}")
@@ -271,18 +493,21 @@ def main(argv=None):
         for sub in ("home", "out", "proxy"):
             os.makedirs(os.path.join(run_dir, sub))
         upstream = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
-        proxy = AllowlistProxy(
-            os.path.join(run_dir, "proxy", "proxy.sock"),
-            [host, *args.allow],
-            upstream,
-        )
+        try:
+            proxy = AllowlistProxy(
+                os.path.join(run_dir, "proxy", "proxy.sock"),
+                allow_hosts,
+                upstream,
+            )
+        except ValueError as e:
+            ap.error(str(e))
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         for _ in range(50):
             if os.path.exists(proxy.sock_path):
                 break
             threading.Event().wait(0.1)
         cmd = build_bwrap_cmd(binary, run_dir, args.mode, args.url,
-                              args.output, args.settle_ms, extra)
+                              args.output, args.settle_ms, extra, timeout=args.timeout)
         try:
             proc = subprocess.run(cmd, timeout=args.timeout)
             rc = proc.returncode
@@ -301,12 +526,12 @@ def main(argv=None):
         if links:
             print(f"warning: symlinks in output, not followed: {links}", file=sys.stderr)
         if rc == 0:
-            if os.path.islink(out_path) or not os.path.isfile(out_path):
-                print("error: expected output file missing or a symlink", file=sys.stderr)
+            try:
+                written = copy_output_safely(out_path, args.output)
+            except OSError as e:
+                print(f"error: {e}", file=sys.stderr)
                 return 1
-            shutil.copyfile(out_path, args.output)
-            print(f"wrote {args.output} ({os.path.getsize(args.output)} bytes)",
-                  file=sys.stderr)
+            print(f"wrote {args.output} ({written} bytes)", file=sys.stderr)
         return rc
     finally:
         if args.keep_run:

@@ -44,11 +44,12 @@ host                                          bubblewrap box
   to in plaintext. Without an upstream proxy, the outside proxy resolves
   the host itself and refuses non-public IPs, so an allowlisted name cannot
   be rebound to a LAN or localhost target.
-- https only, no userinfo, no IP-literal hosts. Cookie, header, user-agent
-  and `--insecure` options are refused by the wrapper.
+- https only, no userinfo, no IP-literal hosts. Only allowlisted display
+  and formatting options may be passed after `--`.
 - Optionally pin the binary: `--sha256` is checked before every run.
-- Output is scanned for symlinks afterwards and never followed; the result
-  file must be a regular file before it is copied out.
+- Output is checked for symlinks on both source and destination, capped in
+  size (64 MiB), and copied atomically. Process resources, `/tmp`, and
+  proxy concurrency/header timeouts are also bounded.
 
 ## Usage
 
@@ -67,7 +68,9 @@ binary (see upstream install instructions; verify its SHA256SUMS).
 ```
 
 Modes: `markdown`, `text`, `html`, `screenshot`, `links`, `metadata`.
-Extra Blood Browser options can follow `--`, minus the refused ones above.
+Allowlisted display and formatting options (such as `--full-page`,
+`--no-js`, `--viewport`, `--selector`, `--format`, `--quality`) can
+follow `--`.
 
 The `--sha256` example above is the *extracted* Blood Browser v0.1.6
 (linux-x64) binary as measured by the author. Note that upstream

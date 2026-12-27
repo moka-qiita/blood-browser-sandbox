@@ -39,7 +39,9 @@ host                                          bubblewrap box
   outside the box. By default only the target URL's host is allowed on port
   443; extra hosts (CDNs) must be named with `--allow`.
 - If `https_proxy` is set, the outside proxy adds those credentials; they
-  never enter the box. Without an upstream proxy, the outside proxy resolves
+  never enter the box. Only `http://` upstream proxies are supported;
+  an `https://` (TLS-to-the-proxy) upstream is refused rather than spoken
+  to in plaintext. Without an upstream proxy, the outside proxy resolves
   the host itself and refuses non-public IPs, so an allowlisted name cannot
   be rebound to a LAN or localhost target.
 - https only, no userinfo, no IP-literal hosts. Cookie, header, user-agent

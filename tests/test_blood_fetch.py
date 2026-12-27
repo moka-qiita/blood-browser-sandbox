@@ -492,7 +492,8 @@ def _bwrap_usable():
     import subprocess
     return subprocess.run(
         ["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr",
-         "/usr/bin/true"],
+         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+         "--symlink", "usr/bin", "/bin", "/bin/true"],
         capture_output=True).returncode == 0
 
 

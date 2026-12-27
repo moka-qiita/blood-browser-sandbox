@@ -14,9 +14,9 @@ Selenium/MCP support. It is also early and, in its own README's words:
 > It hasn't had a security audit. Don't open pages you don't trust on a
 > machine with secrets.
 
-This wrapper is the seatbelt for the common case that warning leaves open:
-an agent or script that wants rendered Markdown or a screenshot of a public
-page, on a machine that does hold secrets.
+This sandbox wrapper covers the common case that warning leaves open:
+an agent harness or script that wants rendered Markdown or a screenshot of
+a public page, on a machine that does hold secrets.
 
 ## How it works
 

@@ -3,7 +3,7 @@
 
 Blood Browser (https://github.com/context-dot-dev/blood-browser) is a small
 headless browser that has not had a security audit; its README says not to
-open untrusted pages on a machine with secrets. This wrapper is the seatbelt
+open untrusted pages on a machine with secrets. This sandbox wrapper is the harness-side guardrail
 for using it for public-page retrieval anyway:
 
 - The browser runs in a bubblewrap box: fresh empty HOME, cleared

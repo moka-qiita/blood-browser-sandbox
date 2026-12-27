@@ -280,9 +280,13 @@ class AllowlistProxy:
             if not is_public_ip(sockaddr[0]):
                 last_err = OSError(f"{host} resolves to non-public {sockaddr[0]}")
                 continue
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(15)
             try:
-                return socket.create_connection(sockaddr, timeout=15)
+                sock.connect(sockaddr)
+                return sock
             except OSError as e:
+                sock.close()
                 last_err = e
         raise last_err or OSError(f"cannot connect to {host}:443")
 
@@ -336,7 +340,13 @@ class AllowlistProxy:
                     client.close()
                     return
                 req += chunk
-            parts = req.split(b"\r\n", 1)[0].decode("latin1").split(" ")
+            if b"\r\n\r\n" not in req:
+                self._append_log("deny oversized-header")
+                client.sendall(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                client.close()
+                return
+            header, _, leftover = req.partition(b"\r\n\r\n")
+            parts = header.split(b"\r\n", 1)[0].decode("latin1").split(" ")
             if len(parts) != 3 or parts[0] != "CONNECT":
                 client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
                 client.close()
@@ -358,6 +368,8 @@ class AllowlistProxy:
             upstream = self._connect_upstream(host)
             client.settimeout(None)
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if leftover:
+                upstream.sendall(leftover)
             self._relay(client, upstream)
         except OSError as e:
             self._append_log(f"error {type(e).__name__}: {e}")
@@ -424,8 +436,6 @@ def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra, timeo
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64",
         "--symlink", "usr/bin", "/bin",
-        "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
-        "--ro-bind", "/etc/hosts", "/etc/hosts",
         "--ro-bind", "/etc/ssl", "/etc/ssl",
         "--tmpfs", "/proc", "--dev", "/dev",
         "--size", str(MAX_TMPFS_BYTES), "--tmpfs", "/tmp",
@@ -433,7 +443,7 @@ def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra, timeo
         "--ro-bind", binary, "/work/blood-browser",
         "--bind", os.path.join(run_dir, "out"), "/work/out",
         "--bind", os.path.join(run_dir, "home"), "/home/sandbox",
-        "--bind", os.path.join(run_dir, "proxy"), "/proxy",
+        "--ro-bind", os.path.join(run_dir, "proxy"), "/proxy",
         "--chdir", "/work/out",
         "/bin/sh", "-c", inner, "sh", mode, url, outfile, *extra,
     ]
@@ -536,7 +546,13 @@ def main(argv=None):
         if args.keep_run:
             print(f"run dir kept: {run_dir}", file=sys.stderr)
         else:
-            shutil.rmtree(run_dir, ignore_errors=True)
+            def _restore(func, path, _exc):
+                try:
+                    os.chmod(path, 0o700)
+                    func(path)
+                except OSError:
+                    pass
+            shutil.rmtree(run_dir, onerror=_restore)
 
 
 if __name__ == "__main__":

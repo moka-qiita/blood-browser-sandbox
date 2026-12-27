@@ -522,5 +522,76 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(f.read().strip(), "hello-from-box")
 
 
+
+class TestMediumFixes(unittest.TestCase):
+    def test_bwrap_cmd_reduced_exposure(self):
+        cmd = build_bwrap_cmd("/tmp/bb", "/tmp/run", "markdown", "https://example.com", "o.md", 1000, [])
+        joined = " ".join(cmd)
+        self.assertNotIn("/etc/hosts", joined)
+        self.assertNotIn("resolv.conf", joined)
+        i = cmd.index("/proxy")
+        self.assertEqual(cmd[i - 2], "--ro-bind")
+
+    def test_direct_ipv6_sockaddr(self):
+        import blood_fetch
+        proxy = AllowlistProxy("/tmp/x.sock", ["example.com"])
+        fake = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "",
+                 ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0))]
+        connected = {}
+
+        class FakeSock:
+            def settimeout(self, t): pass
+            def connect(self, sockaddr): connected["sockaddr"] = sockaddr
+            def close(self): pass
+
+        with mock.patch.object(blood_fetch.socket, "getaddrinfo", return_value=fake), \
+             mock.patch.object(blood_fetch.socket, "socket", return_value=FakeSock()):
+            proxy._connect_upstream("example.com")
+        self.assertEqual(connected["sockaddr"][0], "2606:2800:220:1:248:1893:25c8:1946")
+
+    def test_connect_pipelined_bytes_relayed(self):
+        upstream = socket.socket(); upstream.bind(("127.0.0.1", 0)); upstream.listen(1)
+        self.addCleanup(upstream.close)
+        port = upstream.getsockname()[1]
+        received = {}
+
+        def serve():
+            conn, _ = upstream.accept()
+            req = b""
+            while b"\r\n\r\n" not in req:
+                req += conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            received["data"] = conn.recv(4096)
+            conn.close()
+        threading.Thread(target=serve, daemon=True).start()
+        tmp = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, tmp, True)
+        sock_path = os.path.join(tmp, "p.sock")
+        proxy = AllowlistProxy(sock_path, ["example.com"], f"http://127.0.0.1:{port}")
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        for _ in range(100):
+            if os.path.exists(sock_path): break
+            threading.Event().wait(0.02)
+        client = socket.socket(socket.AF_UNIX); client.settimeout(5); client.connect(sock_path)
+        client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nPIPELINED")
+        self.assertIn(b"200", client.recv(4096))
+        client.close()
+        for _ in range(100):
+            if "data" in received: break
+            threading.Event().wait(0.02)
+        self.assertEqual(received.get("data"), b"PIPELINED")
+
+    def test_connect_oversized_header_rejected(self):
+        tmp = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, tmp, True)
+        sock_path = os.path.join(tmp, "p.sock")
+        proxy = AllowlistProxy(sock_path, ["example.com"])
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        for _ in range(100):
+            if os.path.exists(sock_path): break
+            threading.Event().wait(0.02)
+        client = socket.socket(socket.AF_UNIX); client.settimeout(5); client.connect(sock_path)
+        client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nX: " + b"A" * 20000)
+        self.assertIn(b"431", client.recv(4096))
+        client.close()
+
 if __name__ == "__main__":
     unittest.main()

@@ -1444,5 +1444,22 @@ class TestRootReadOnly(unittest.TestCase):
             )
 
 
+class TestDevReadOnly(unittest.TestCase):
+    """Issue #6: /dev (including /dev/shm) must not stay writable tmpfs."""
+
+    def test_bwrap_cmd_remounts_dev_readonly_after_dev_mount(self):
+        cmd = build_bwrap_cmd(
+            "/tmp/bb", "/tmp/run", "markdown",
+            "https://example.com", "o.md", 1000, [],
+        )
+        dev_idx = cmd.index("--dev")
+        remount_positions = [
+            i for i in range(len(cmd) - 1)
+            if cmd[i] == "--remount-ro" and cmd[i + 1] == "/dev"
+        ]
+        self.assertEqual(len(remount_positions), 1)
+        self.assertLess(dev_idx, remount_positions[0])
+        self.assertLess(remount_positions[0], cmd.index("/bin/sh"))
+
 if __name__ == "__main__":
     unittest.main()

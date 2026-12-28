@@ -493,6 +493,7 @@ def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra, timeo
         "--bind", os.path.join(run_dir, "out"), "/work/out",
         "--bind", os.path.join(run_dir, "home"), "/home/sandbox",
         "--ro-bind", os.path.join(run_dir, "proxy"), "/proxy",
+        "--remount-ro", "/dev",
         "--remount-ro", "/",
         "--chdir", "/work/out",
         "/bin/sh", "-c", inner, "sh", mode, url, outfile, *extra,

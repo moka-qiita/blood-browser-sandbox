@@ -18,6 +18,27 @@ import blood_fetch
 from blood_fetch import AllowlistProxy, build_bwrap_cmd, is_public_ip, main, sha256_of, validate_url
 
 
+def _connect_unix(sock_path, timeout=5.0, deadline=2.0):
+    """Connect to a proxy Unix socket, retrying while listen() is not ready.
+
+    The socket file appears at bind() time, before listen(), so an immediate
+    connect can be refused on a loaded CI runner. Retry briefly instead of
+    treating that startup race as a test failure.
+    """
+    end = time.monotonic() + deadline
+    while True:
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(timeout)
+        try:
+            client.connect(sock_path)
+            return client
+        except (ConnectionRefusedError, FileNotFoundError):
+            client.close()
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.02)
+
+
 class TestBaselineCompatibility(unittest.TestCase):
     """Preserves all 17 original assertions without external dependencies."""
 
@@ -386,11 +407,11 @@ class TestH08ProxyDoS(unittest.TestCase):
             c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                c1.connect(sock_path)
+                c1 = _connect_unix(sock_path)
                 c1.sendall(b"CONNECT example.com:443")
                 time.sleep(0.05)
 
-                c2.connect(sock_path)
+                c2 = _connect_unix(sock_path)
                 c2.settimeout(1.0)
                 resp = c2.recv(4096)
                 self.assertIn(b"503", resp)
@@ -421,7 +442,7 @@ class TestProxy(unittest.TestCase):
     def _connect(self, sock_path, target):
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         return client
 
@@ -441,7 +462,7 @@ class TestProxy(unittest.TestCase):
         _, sock_path = self._start_proxy(["example.com"])
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(b"GET http://example.com/ HTTP/1.1\r\n\r\n")
         self.assertIn(b"405", client.recv(4096))
         client.close()
@@ -778,7 +799,7 @@ class TestMediumFixes(unittest.TestCase):
         for _ in range(100):
             if os.path.exists(sock_path): break
             threading.Event().wait(0.02)
-        client = socket.socket(socket.AF_UNIX); client.settimeout(5); client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nPIPELINED")
         self.assertIn(b"200", client.recv(4096))
         client.close()
@@ -795,7 +816,7 @@ class TestMediumFixes(unittest.TestCase):
         for _ in range(100):
             if os.path.exists(sock_path): break
             threading.Event().wait(0.02)
-        client = socket.socket(socket.AF_UNIX); client.settimeout(5); client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nX: " + b"A" * 20000)
         self.assertIn(b"431", client.recv(4096))
         client.close()
@@ -854,7 +875,7 @@ class TestMediumFixes(unittest.TestCase):
         self.assertEqual(len(exact_hdr), 16384)
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(exact_hdr)
         self.assertIn(b"200", client.recv(4096))
         client.close()
@@ -864,7 +885,7 @@ class TestMediumFixes(unittest.TestCase):
         self.assertEqual(len(over_hdr), 16385)
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(over_hdr)
         self.assertIn(b"431", client.recv(4096))
         client.close()
@@ -894,7 +915,7 @@ class TestMediumFixes(unittest.TestCase):
             with self.subTest(case=label):
                 client = socket.socket(socket.AF_UNIX)
                 client.settimeout(5)
-                client.connect(sock_path)
+                client = _connect_unix(sock_path)
                 client.sendall(part1)
                 threading.Event().wait(0.05)
                 client.sendall(part2)
@@ -929,7 +950,7 @@ class TestMediumFixes(unittest.TestCase):
         self.assertEqual(len(header), 59)
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(header + payload)
         self.assertIn(b"200", client.recv(4096))
         for _ in range(100):
@@ -1029,7 +1050,7 @@ class TestMediumFixes(unittest.TestCase):
             threading.Event().wait(0.02)
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         self.addCleanup(client.close)
         client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
         received = b""
@@ -1276,7 +1297,7 @@ class TestLogSanitization(unittest.TestCase):
         proxy, sock_path = self._start_proxy(["example.com"])
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         payload = "example.com:80\x1b[31m\nINJECTED"
         client.sendall(f"CONNECT {payload} HTTP/1.1\r\nHost: example.com\r\n\r\n".encode("latin1"))
         resp = client.recv(4096)
@@ -1289,7 +1310,7 @@ class TestLogSanitization(unittest.TestCase):
         proxy, sock_path = self._start_proxy(["example.com"])
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         payload = "example.com:" + ("8" * 16000)
         client.sendall(f"CONNECT {payload} HTTP/1.1\r\n\r\n".encode("ascii"))
         resp = client.recv(4096)
@@ -1306,7 +1327,7 @@ class TestLogSanitization(unittest.TestCase):
         proxy._connect_upstream_with_leftover = fail_connect
         client = socket.socket(socket.AF_UNIX)
         client.settimeout(5)
-        client.connect(sock_path)
+        client = _connect_unix(sock_path)
         client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
         client.recv(4096)
         client.close()

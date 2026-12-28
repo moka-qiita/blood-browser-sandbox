@@ -1363,5 +1363,86 @@ class TestLow34Fixes(unittest.TestCase):
         self.assertIn("-W default -m unittest discover -s tests -v", content)
 
 
+
+class TestRootReadOnly(unittest.TestCase):
+    """Issue #5: bwrap root / must be remounted read-only after all mounts."""
+
+    def test_bwrap_cmd_remounts_root_readonly_after_mounts(self):
+        cmd = build_bwrap_cmd(
+            "/tmp/bb", "/tmp/run", "markdown",
+            "https://example.com", "o.md", 1000, [],
+        )
+        remount_positions = [
+            i for i in range(len(cmd) - 1)
+            if cmd[i] == "--remount-ro" and cmd[i + 1] == "/"
+        ]
+        self.assertEqual(
+            len(remount_positions), 1,
+            f"expected single '--remount-ro /' in bwrap cmd, got {remount_positions}",
+        )
+        ro_idx = remount_positions[0]
+
+        required_mounts = [
+            ("--ro-bind", "/usr", "/usr"),
+            ("--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs"),
+            ("--tmpfs", "/proc"),
+            ("--remount-ro", "/proc"),
+            ("--dev", "/dev"),
+            ("--tmpfs", "/tmp"),
+            ("--dir", "/work"),
+            ("--ro-bind", "/tmp/bb", "/work/blood-browser"),
+            ("--bind", "/tmp/run/out", "/work/out"),
+            ("--bind", "/tmp/run/home", "/home/sandbox"),
+            ("--ro-bind", "/tmp/run/proxy", "/proxy"),
+        ]
+        for mount in required_mounts:
+            n = len(mount)
+            matches = [
+                i for i in range(len(cmd) - n + 1)
+                if tuple(cmd[i : i + n]) == mount
+            ]
+            self.assertEqual(len(matches), 1, f"mount {mount} not found uniquely in {cmd}")
+            self.assertLess(
+                matches[0], ro_idx,
+                f"mount {mount} at {matches[0]} must precede '--remount-ro /' at {ro_idx}",
+            )
+
+        sh_idx = cmd.index("/bin/sh")
+        self.assertLess(ro_idx, sh_idx, "'--remount-ro /' must precede command execution")
+
+    @unittest.skipUnless(_bwrap_usable(), "usable bwrap/socat required")
+    def test_root_and_work_not_writable_in_box(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        mock_bin = os.path.join(tmp, "blood-browser")
+        with open(mock_bin, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do if [ \"$1\" = '-o' ]; then out=\"$2\"; fi; shift; done\n"
+                "root_w=no; touch /testfile 2>/dev/null && root_w=yes\n"
+                "root_chmod_w=no; chmod u+w / 2>/dev/null && touch /testfile2 2>/dev/null && root_chmod_w=yes\n"
+                "work_w=no; touch /work/testfile 2>/dev/null && work_w=yes\n"
+                "work_chmod_w=no; chmod u+w /work 2>/dev/null && touch /work/testfile2 2>/dev/null && work_chmod_w=yes\n"
+                "tmp_w=no; touch /tmp/testfile 2>/dev/null && tmp_w=yes\n"
+                "out_w=no; touch /work/out/testfile 2>/dev/null && out_w=yes\n"
+                "home_w=no; touch /home/sandbox/testfile 2>/dev/null && home_w=yes\n"
+                "echo \"root_w=$root_w root_chmod_w=$root_chmod_w work_w=$work_w work_chmod_w=$work_chmod_w tmp_w=$tmp_w out_w=$out_w home_w=$home_w\" > \"$out\"\n"
+            )
+        os.chmod(mock_bin, 0o755)
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            rc = main(["markdown", "https://example.com", "-o", "o.md", "--binary", mock_bin])
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp, "o.md"), encoding="utf-8") as f:
+            self.assertEqual(
+                f.read().strip(),
+                "root_w=no root_chmod_w=no work_w=no work_chmod_w=no tmp_w=yes out_w=yes home_w=yes",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,8 +6,8 @@
 Fetch public web pages with [Blood Browser](https://github.com/context-dot-dev/blood-browser)
 without giving it your machine.
 
-Blood Browser is a ~27 MB headless browser (v0.1.6 linux-x64 binary:
-27,425,360 bytes, 26.2 MiB) written from scratch — no Chromium,
+Blood Browser is a ~27 MB headless browser (v0.1.12 linux-x64 binary:
+27,577,800 bytes, 26.3 MiB) written from scratch — no Chromium,
 its own JavaScript engine, Markdown/screenshot/PDF output, Playwright/Puppeteer/
 Selenium/MCP support. It is also early and, in its own README's words:
 
@@ -68,7 +68,7 @@ chmod +x blood-browser
 # Markdown of a public page
 ./blood_fetch.py markdown https://example.com -o example.md \
   --binary ./blood-browser \
-  --sha256 c22015af691fd88a2e31bbe09dcce1a849ec50b519f9dcf857b105c6a3335ca2
+  --sha256 d524402e482037fadcc42c19e8c83285f8bb3b5443ee7105deafb7d771e08c08
 
 # Screenshot; allow the site's CDN host explicitly if assets are missing
 ./blood_fetch.py screenshot https://example.com -o example.png \
@@ -80,7 +80,7 @@ Allowlisted display and formatting options (such as `--full-page`,
 `--no-js`, `--viewport`, `--selector`, `--format`, `--quality`) can
 follow `--`.
 
-The `--sha256` example above is the *extracted* Blood Browser v0.1.6
+The `--sha256` example above is the *extracted* Blood Browser v0.1.12
 (linux-x64) binary as measured by the author. Note that upstream
 `SHA256SUMS` lists the hash of the `.gz` archive, which is a different
 value; `--sha256` here pins the extracted binary you actually run.
@@ -90,13 +90,13 @@ value; `--sha256` here pins the extracted binary you actually run.
 Sandboxing is not free. Two measurements, both `--settle-ms 1000`, `-j 1`,
 median of 5 runs, through an upstream proxy:
 
-This Python wrapper, end to end (2026-12-27, Blood Browser v0.1.6):
+This Python wrapper, end to end (2026-12-28, Blood Browser v0.1.12):
 
 | target | median | range |
 | --- | --- | --- |
-| example.com Markdown | 1.17 s | 0.97–1.76 s |
-| vendor site screenshot | 2.71 s | 2.56–5.92 s |
-| Wikipedia article Markdown | 5.05 s | 3.62–30.25 s |
+| example.com Markdown | 1.16 s | 0.84–1.37 s |
+| vendor site screenshot | 2.62 s | 2.47–3.75 s |
+| Wikipedia article Markdown | 3.84 s | 3.60–13.71 s |
 
 Wikipedia's spread is network-bound, not sandbox-bound; treat the median as
 indicative only.
@@ -135,7 +135,7 @@ Out of scope, honestly:
 
 ## What still reaches the model: hidden-text channels
 
-Measured with a local fixture (Blood Browser v0.1.6, offline) in which each
+Measured with a local fixture (Blood Browser v0.1.12, offline) in which each
 channel carried a unique marker. "Markdown" is what an agent would read.
 
 | channel | Markdown | text | screenshot |

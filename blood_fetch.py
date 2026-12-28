@@ -55,6 +55,11 @@ MAX_NOFILE = 256
 MAX_PROXY_CONNS = 16
 PROXY_HEADER_TIMEOUT = 10.0
 PROXY_LOG_MAXLEN = 200
+PROXY_LOG_ENTRY_MAXLEN = 256
+
+_PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 _HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -238,40 +243,56 @@ class AllowlistProxy:
         self.header_timeout = header_timeout
         self._log_lock = threading.Lock()
         self.log = collections.deque(maxlen=PROXY_LOG_MAXLEN)
+        self._srv = None
 
     def _append_log(self, msg):
+        text = _ANSI_ESCAPE_RE.sub("", str(msg))
+        text = _CTRL_CHAR_RE.sub("", text)[:PROXY_LOG_ENTRY_MAXLEN]
         with self._log_lock:
-            self.log.append(msg)
+            self.log.append(text)
 
     def _connect_upstream(self, host):
+        sock, _ = self._connect_upstream_with_leftover(host)
+        return sock
+
+    def _connect_upstream_with_leftover(self, host):
         host = validate_hostname(host)
         if self.upstream and self.upstream.hostname:
             up = socket.create_connection(
                 (self.upstream.hostname, self.upstream.port or 3128), timeout=15
             )
-            auth = ""
-            if self.upstream.username:
-                cred = "{}:{}".format(
-                    urllib.parse.unquote(self.upstream.username),
-                    urllib.parse.unquote(self.upstream.password or ""),
+            try:
+                auth = ""
+                if self.upstream.username:
+                    cred = "{}:{}".format(
+                        urllib.parse.unquote(self.upstream.username),
+                        urllib.parse.unquote(self.upstream.password or ""),
+                    )
+                    auth = "Proxy-Authorization: Basic " + base64.b64encode(
+                        cred.encode()
+                    ).decode() + "\r\n"
+                up.sendall(
+                    f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{auth}\r\n".encode()
                 )
-                auth = "Proxy-Authorization: Basic " + base64.b64encode(
-                    cred.encode()
-                ).decode() + "\r\n"
-            up.sendall(
-                f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{auth}\r\n".encode()
-            )
-            resp = b""
-            while b"\r\n\r\n" not in resp and len(resp) < 16384:
-                chunk = up.recv(4096)
-                if not chunk:
-                    break
-                resp += chunk
-            status_line = resp.split(b"\r\n", 1)[0]
-            if not _STATUS_200_RE.fullmatch(status_line):
-                up.close()
-                raise OSError("upstream proxy refused CONNECT")
-            return up
+                resp = b""
+                while b"\r\n\r\n" not in resp and len(resp) < 16384:
+                    chunk = up.recv(min(4096, 16384 - len(resp)))
+                    if not chunk:
+                        break
+                    resp += chunk
+                if b"\r\n\r\n" not in resp:
+                    raise OSError("upstream proxy sent invalid CONNECT response")
+                header, _, leftover = resp.partition(b"\r\n\r\n")
+                status_line = header.split(b"\r\n", 1)[0]
+                if not _STATUS_200_RE.fullmatch(status_line):
+                    raise OSError("upstream proxy refused CONNECT")
+                return up, leftover
+            except BaseException:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+                raise
         # Direct mode: resolve outside the box and refuse non-public IPs,
         # so an allowlisted name cannot be rebound to a LAN/localhost target.
         infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
@@ -281,13 +302,16 @@ class AllowlistProxy:
                 last_err = OSError(f"{host} resolves to non-public {sockaddr[0]}")
                 continue
             sock = socket.socket(family, socktype, proto)
-            sock.settimeout(15)
             try:
+                sock.settimeout(15)
                 sock.connect(sockaddr)
-                return sock
+                return sock, b""
             except OSError as e:
                 sock.close()
                 last_err = e
+            except BaseException:
+                sock.close()
+                raise
         raise last_err or OSError(f"cannot connect to {host}:443")
 
     @staticmethod
@@ -330,7 +354,7 @@ class AllowlistProxy:
                     return
                 client.settimeout(remaining)
                 try:
-                    chunk = client.recv(4096)
+                    chunk = client.recv(min(4096, 16384 - len(req)))
                 except socket.timeout:
                     self._append_log("deny header-timeout")
                     client.sendall(b"HTTP/1.1 408 Request Timeout\r\n\r\n")
@@ -359,17 +383,32 @@ class AllowlistProxy:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                 client.close()
                 return
+            if not _PORT_RE.fullmatch(port) or int(port) > 65535:
+                self._append_log("deny invalid-port")
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                client.close()
+                return
             if host not in self.allow or port != "443":
                 self._append_log(f"deny {host}:{port}")
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 client.close()
                 return
             self._append_log(f"allow {host}:{port}")
-            upstream = self._connect_upstream(host)
-            client.settimeout(None)
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            if leftover:
-                upstream.sendall(leftover)
+            upstream, up_leftover = self._connect_upstream_with_leftover(host)
+            try:
+                client.settimeout(None)
+                upstream.settimeout(None)
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                if up_leftover:
+                    client.sendall(up_leftover)
+                if leftover:
+                    upstream.sendall(leftover)
+            except BaseException:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+                raise
             self._relay(client, upstream)
         except OSError as e:
             self._append_log(f"error {type(e).__name__}: {e}")
@@ -378,13 +417,22 @@ class AllowlistProxy:
             except OSError:
                 pass
 
-    def serve_forever(self):
+    def bind(self):
         if os.path.exists(self.sock_path):
             os.unlink(self.sock_path)
         srv = socket.socket(socket.AF_UNIX)
-        srv.bind(self.sock_path)
-        os.chmod(self.sock_path, 0o600)
-        srv.listen(16)
+        try:
+            srv.bind(self.sock_path)
+            os.chmod(self.sock_path, 0o600)
+            srv.listen(16)
+        except OSError:
+            srv.close()
+            raise
+        self._srv = srv
+        return srv
+
+    def serve_forever(self):
+        srv = self._srv if self._srv is not None else self.bind()
         while True:
             client, _ = srv.accept()
             if not self._sem.acquire(blocking=False):
@@ -436,8 +484,9 @@ def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra, timeo
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64",
         "--symlink", "usr/bin", "/bin",
-        "--ro-bind", "/etc/ssl", "/etc/ssl",
-        "--tmpfs", "/proc", "--dev", "/dev",
+        "--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs",
+        "--size", "4096", "--tmpfs", "/proc", "--remount-ro", "/proc",
+        "--dev", "/dev",
         "--size", str(MAX_TMPFS_BYTES), "--tmpfs", "/tmp",
         "--dir", "/work",
         "--ro-bind", binary, "/work/blood-browser",
@@ -447,6 +496,29 @@ def build_bwrap_cmd(binary, run_dir, mode, url, outfile, settle_ms, extra, timeo
         "--chdir", "/work/out",
         "/bin/sh", "-c", inner, "sh", mode, url, outfile, *extra,
     ]
+
+
+def _cleanup_run_dir(run_dir):
+    """Remove run_dir without following symlinks, restoring directory modes first."""
+    stack = [run_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            st = os.lstat(current)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            if (st.st_mode & 0o700) != 0o700:
+                os.chmod(current, 0o700)
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def main(argv=None):
@@ -476,7 +548,7 @@ def main(argv=None):
         extra = validate_extra_args(extra)
     except ValueError as e:
         ap.error(str(e))
-    if os.path.basename(args.output) != args.output or args.output.startswith("."):
+    if os.path.basename(args.output) != args.output or args.output.startswith((".", "-")):
         ap.error("output must be a plain filename")
     try:
         host = validate_url(args.url)
@@ -510,11 +582,16 @@ def main(argv=None):
             )
         except ValueError as e:
             ap.error(str(e))
+        try:
+            proxy.bind()
+        except OSError as e:
+            print(
+                f"error: failed to bind proxy socket {proxy.sock_path!r} ({e}); "
+                "if the path is too long, set a shorter TMPDIR",
+                file=sys.stderr,
+            )
+            return 1
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
-        for _ in range(50):
-            if os.path.exists(proxy.sock_path):
-                break
-            threading.Event().wait(0.1)
         cmd = build_bwrap_cmd(binary, run_dir, args.mode, args.url,
                               args.output, args.settle_ms, extra, timeout=args.timeout)
         try:
@@ -546,13 +623,7 @@ def main(argv=None):
         if args.keep_run:
             print(f"run dir kept: {run_dir}", file=sys.stderr)
         else:
-            def _restore(func, path, _exc):
-                try:
-                    os.chmod(path, 0o700)
-                    func(path)
-                except OSError:
-                    pass
-            shutil.rmtree(run_dir, onerror=_restore)
+            _cleanup_run_dir(run_dir)
 
 
 if __name__ == "__main__":

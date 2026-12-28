@@ -53,7 +53,7 @@ host                                          bubblewrap box
 
 ## Usage
 
-Requirements: Linux, `bwrap`, `socat`, Python 3.9+, and a `blood-browser`
+Requirements: Linux, `bwrap`, `socat`, Python 3.13+, and a `blood-browser`
 binary. To get one (linux-x64 example; see upstream for other platforms):
 
 ```sh

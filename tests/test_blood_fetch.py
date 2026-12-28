@@ -486,6 +486,43 @@ class TestWrapperExtras(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main(["markdown", "https://example.com", "-o", "o.md", "--", "--cookie", "a=b"])
 
+    def test_main_rejects_leading_dash_output(self):
+        import io
+        for flag in ("--output=-foo", "-o=-foo"):
+            stderr = io.StringIO()
+            with self.subTest(flag=flag), mock.patch.object(sys, "stderr", stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    main(["markdown", "https://example.com", flag])
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertIn("output", stderr.getvalue())
+
+    def test_main_fails_fast_on_long_tmpdir(self):
+        import io
+        base = tempfile.mkdtemp(prefix="bf-e1-")
+        self.addCleanup(shutil.rmtree, base, True)
+        long_tmp = os.path.join(base, "a" * 120)
+        os.makedirs(long_tmp)
+        mock_bin = os.path.join(base, "mock-blood-browser")
+        with open(mock_bin, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(mock_bin, 0o755)
+        stderr = io.StringIO()
+        start = time.monotonic()
+        with mock.patch.dict(os.environ, {"TMPDIR": long_tmp}), \
+             mock.patch.object(tempfile, "tempdir", None), \
+             mock.patch.object(blood_fetch.subprocess, "run") as mock_run, \
+             mock.patch.object(sys, "stderr", stderr):
+            rc = main(["markdown", "https://example.com", "-o", "o.md", "--binary", mock_bin])
+        elapsed = time.monotonic() - start
+        self.assertNotEqual(rc, 0)
+        mock_run.assert_not_called()
+        self.assertLess(elapsed, 2.0, f"expected fast failure, took {elapsed:.2f}s")
+        err_text = stderr.getvalue()
+        self.assertTrue(
+            "AF_UNIX" in err_text or "too long" in err_text.lower() or "TMPDIR" in err_text,
+            f"expected clear error message, got: {err_text!r}",
+        )
+
 def _bwrap_usable():
     if not (shutil.which("bwrap") and shutil.which("socat")):
         return False
@@ -521,6 +558,31 @@ class TestEndToEnd(unittest.TestCase):
         with open(os.path.join(tmp, "o.md")) as f:
             self.assertEqual(f.read().strip(), "hello-from-box")
 
+    def test_proc_not_writable_in_box(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        mock_bin = os.path.join(tmp, "blood-browser")
+        with open(mock_bin, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do if [ \"$1\" = '-o' ]; then out=\"$2\"; fi; shift; done\n"
+                "w1=no; touch /proc/testfile 2>/dev/null && w1=yes\n"
+                "w2=no; chmod u+w /proc 2>/dev/null && touch /proc/testfile 2>/dev/null && w2=yes\n"
+                "realproc=no; [ -e /proc/self/cmdline ] && realproc=yes\n"
+                "echo \"w1=$w1 w2=$w2 realproc=$realproc\" > \"$out\"\n"
+            )
+        os.chmod(mock_bin, 0o755)
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            rc = main(["markdown", "https://example.com", "-o", "o.md", "--binary", mock_bin])
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(rc, 0)
+        with open(os.path.join(tmp, "o.md")) as f:
+            self.assertEqual(f.read().strip(), "w1=no w2=no realproc=no")
+
 
 
 class TestMediumFixes(unittest.TestCase):
@@ -532,22 +594,167 @@ class TestMediumFixes(unittest.TestCase):
         i = cmd.index("/proxy")
         self.assertEqual(cmd[i - 2], "--ro-bind")
 
+    def test_proc_mount_capped_and_readonly(self):
+        cmd = build_bwrap_cmd("/tmp/bb", "/tmp/run", "markdown", "https://example.com", "o.md", 1000, [])
+        proc_idx = cmd.index("/proc")
+        self.assertGreaterEqual(proc_idx, 3)
+        self.assertEqual(cmd[proc_idx - 3], "--size")
+        self.assertEqual(cmd[proc_idx - 1], "--tmpfs")
+        proc_size = int(cmd[proc_idx - 2])
+        self.assertGreater(proc_size, 0)
+        self.assertLessEqual(proc_size, blood_fetch.MAX_TMPFS_BYTES)
+        self.assertEqual(cmd[proc_idx + 1 : proc_idx + 3], ["--remount-ro", "/proc"])
+
     def test_direct_ipv6_sockaddr(self):
-        import blood_fetch
         proxy = AllowlistProxy("/tmp/x.sock", ["example.com"])
-        fake = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "",
-                 ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0))]
-        connected = {}
+        sockaddr6 = ("2606:2800:220:1:248:1893:25c8:1946", 443, 123, 4)
+        sockaddr4 = ("93.184.216.34", 443)
+        fake = [
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr6),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr4),
+        ]
+        created = []
 
         class FakeSock:
-            def settimeout(self, t): pass
-            def connect(self, sockaddr): connected["sockaddr"] = sockaddr
-            def close(self): pass
+            def __init__(self, family, socktype, proto):
+                self.args = (family, socktype, proto)
+                self.timeouts = []
+                self.connected_to = None
+                self.closed = False
+                created.append(self)
+
+            def settimeout(self, t):
+                self.timeouts.append(t)
+
+            def connect(self, sockaddr):
+                self.connected_to = sockaddr
+                if sockaddr[0].startswith("2606:"):
+                    raise OSError("network unreachable")
+
+            def close(self):
+                self.closed = True
 
         with mock.patch.object(blood_fetch.socket, "getaddrinfo", return_value=fake), \
-             mock.patch.object(blood_fetch.socket, "socket", return_value=FakeSock()):
-            proxy._connect_upstream("example.com")
-        self.assertEqual(connected["sockaddr"][0], "2606:2800:220:1:248:1893:25c8:1946")
+             mock.patch.object(blood_fetch.socket, "socket", side_effect=FakeSock):
+            res = proxy._connect_upstream("example.com")
+
+        self.assertEqual(len(created), 2)
+        s6, s4 = created
+        self.assertEqual(s6.args, (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP))
+        self.assertEqual(s6.timeouts, [15])
+        self.assertEqual(s6.connected_to, sockaddr6)
+        self.assertTrue(s6.closed)
+        self.assertIs(res, s4)
+        self.assertEqual(s4.args, (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP))
+        self.assertEqual(s4.timeouts, [15])
+        self.assertEqual(s4.connected_to, sockaddr4)
+        self.assertFalse(s4.closed)
+
+    def test_direct_connect_closes_on_non_oserror(self):
+        proxy = AllowlistProxy("/tmp/x.sock", ["example.com"])
+        sockaddr6 = ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0)
+        fake = [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr6)]
+
+        for fail_in in ("settimeout", "connect"):
+            with self.subTest(fail_in=fail_in):
+                created = []
+
+                class FakeSock:
+                    def __init__(self, family, socktype, proto):
+                        self.closed = False
+                        created.append(self)
+
+                    def settimeout(self, t):
+                        if fail_in == "settimeout":
+                            raise RuntimeError("boom settimeout")
+
+                    def connect(self, sockaddr):
+                        if fail_in == "connect":
+                            raise RuntimeError("boom connect")
+
+                    def close(self):
+                        self.closed = True
+
+                with mock.patch.object(blood_fetch.socket, "getaddrinfo", return_value=fake), \
+                     mock.patch.object(blood_fetch.socket, "socket", side_effect=FakeSock):
+                    with self.assertRaises(RuntimeError):
+                        proxy._connect_upstream("example.com")
+                self.assertEqual(len(created), 1)
+                self.assertTrue(created[0].closed)
+
+    def test_handle_clears_upstream_timeout_before_leftover_and_relay(self):
+        class RecordingSock:
+            def __init__(self, timeout=15):
+                self.timeout = timeout
+                self.events = []
+                self.closed = False
+
+            def settimeout(self, t):
+                self.timeout = t
+                self.events.append(("settimeout", t))
+
+            def sendall(self, data):
+                self.events.append(("sendall", self.timeout, data))
+
+            def close(self):
+                self.closed = True
+
+        # Direct mode mock
+        proxy_direct = AllowlistProxy("/tmp/x.sock", ["example.com"])
+        up_direct = RecordingSock(timeout=15)
+        client_a, client_b = socket.socketpair()
+        self.addCleanup(client_a.close)
+        self.addCleanup(client_b.close)
+        client_b.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nLEFT")
+        relay_seen = {}
+
+        def fake_relay(c, u):
+            relay_seen["timeout"] = u.timeout
+            u.events.append(("relay", u.timeout))
+
+        with mock.patch.object(proxy_direct, "_connect_upstream_with_leftover", return_value=(up_direct, b"")), \
+             mock.patch.object(proxy_direct, "_relay", side_effect=fake_relay):
+            proxy_direct._handle(client_a)
+
+        self.assertEqual(relay_seen.get("timeout"), None)
+        self.assertEqual(
+            up_direct.events,
+            [("settimeout", None), ("sendall", None, b"LEFT"), ("relay", None)],
+        )
+
+        # Upstream proxy mode with real loopback sockets
+        upstream_srv = socket.socket()
+        upstream_srv.bind(("127.0.0.1", 0))
+        upstream_srv.listen(1)
+        self.addCleanup(upstream_srv.close)
+        port = upstream_srv.getsockname()[1]
+
+        def serve():
+            conn, _ = upstream_srv.accept()
+            req = b""
+            while b"\r\n\r\n" not in req:
+                req += conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        proxy_up = AllowlistProxy("/tmp/x.sock", ["example.com"], f"http://127.0.0.1:{port}")
+        c1, c2 = socket.socketpair()
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        c2.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        up_seen = {}
+
+        def capture_relay(c, u):
+            up_seen["timeout"] = u.gettimeout()
+            u.close()
+            c.close()
+
+        with mock.patch.object(proxy_up, "_relay", side_effect=capture_relay):
+            proxy_up._handle(c1)
+
+        self.assertIn("timeout", up_seen)
+        self.assertIsNone(up_seen["timeout"])
 
     def test_connect_pipelined_bytes_relayed(self):
         upstream = socket.socket(); upstream.bind(("127.0.0.1", 0)); upstream.listen(1)
@@ -592,6 +799,569 @@ class TestMediumFixes(unittest.TestCase):
         client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nX: " + b"A" * 20000)
         self.assertIn(b"431", client.recv(4096))
         client.close()
+
+    def _start_proxy_with_upstream(self, on_upstream_conn=None):
+        upstream = None
+        upstream_url = None
+        if on_upstream_conn is not None:
+            upstream = socket.socket()
+            upstream.bind(("127.0.0.1", 0))
+            upstream.listen(4)
+            self.addCleanup(upstream.close)
+            port = upstream.getsockname()[1]
+            upstream_url = f"http://127.0.0.1:{port}"
+
+            def accept_loop():
+                while True:
+                    try:
+                        conn, _ = upstream.accept()
+                    except OSError:
+                        break
+                    threading.Thread(target=on_upstream_conn, args=(conn,), daemon=True).start()
+
+            threading.Thread(target=accept_loop, daemon=True).start()
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sock_path = os.path.join(tmp, "p.sock")
+        proxy = AllowlistProxy(sock_path, ["example.com"], upstream_url)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        for _ in range(100):
+            if os.path.exists(sock_path):
+                break
+            threading.Event().wait(0.02)
+        return sock_path, proxy
+
+    def test_connect_header_exact_limit_and_limit_plus_one(self):
+        def serve(conn):
+            try:
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    req += chunk
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            finally:
+                conn.close()
+
+        sock_path, _ = self._start_proxy_with_upstream(serve)
+        prefix = b"CONNECT example.com:443 HTTP/1.1\r\nX: "
+        suffix = b"\r\n\r\n"
+
+        # Exactly 16384 bytes (including \r\n\r\n) -> 200
+        exact_hdr = prefix + b"A" * (16384 - len(prefix) - len(suffix)) + suffix
+        self.assertEqual(len(exact_hdr), 16384)
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(sock_path)
+        client.sendall(exact_hdr)
+        self.assertIn(b"200", client.recv(4096))
+        client.close()
+
+        # 16385 bytes (limit + 1, including \r\n\r\n) -> 431
+        over_hdr = prefix + b"A" * (16385 - len(prefix) - len(suffix)) + suffix
+        self.assertEqual(len(over_hdr), 16385)
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(sock_path)
+        client.sendall(over_hdr)
+        self.assertIn(b"431", client.recv(4096))
+        client.close()
+
+    def test_connect_header_split_send_oversized_rejected(self):
+        def serve(conn):
+            try:
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    req += chunk
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            finally:
+                conn.close()
+
+        sock_path, _ = self._start_proxy_with_upstream(serve)
+        prefix = b"CONNECT example.com:443 HTTP/1.1\r\nX: "
+        part1 = prefix + b"A" * (16383 - len(prefix))
+        self.assertEqual(len(part1), 16383)
+
+        for label, part2 in [
+            ("16383+4", b"\r\n\r\n"),
+            ("16383+4096", b"B" * 4092 + b"\r\n\r\n"),
+        ]:
+            with self.subTest(case=label):
+                client = socket.socket(socket.AF_UNIX)
+                client.settimeout(5)
+                client.connect(sock_path)
+                client.sendall(part1)
+                threading.Event().wait(0.05)
+                client.sendall(part2)
+                self.assertIn(b"431", client.recv(4096))
+                client.close()
+
+    def test_connect_small_header_with_20kb_pipelined_body(self):
+        received = {}
+        payload = b"P" * 20480
+
+        def serve(conn):
+            try:
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    req += chunk
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                data = b""
+                while len(data) < len(payload):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                received["data"] = data
+            finally:
+                conn.close()
+
+        sock_path, _ = self._start_proxy_with_upstream(serve)
+        header = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+        self.assertEqual(len(header), 59)
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(sock_path)
+        client.sendall(header + payload)
+        self.assertIn(b"200", client.recv(4096))
+        for _ in range(100):
+            if "data" in received:
+                break
+            threading.Event().wait(0.02)
+        client.close()
+        self.assertEqual(received.get("data"), payload)
+
+    def test_upstream_closed_when_leftover_or_200_sendall_fails(self):
+        class FakeClient:
+            def __init__(self, data, fail_200=None):
+                self._data = data
+                self._fail_200 = fail_200
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def recv(self, n):
+                chunk, self._data = self._data[:n], self._data[n:]
+                return chunk
+
+            def sendall(self, data):
+                if self._fail_200 is not None and b"200" in data:
+                    raise self._fail_200
+
+            def close(self):
+                self.closed = True
+
+        class FakeUpstream:
+            def __init__(self, fail_send=None):
+                self._fail_send = fail_send
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def sendall(self, _data):
+                if self._fail_send is not None:
+                    raise self._fail_send
+
+            def close(self):
+                self.closed = True
+
+        req_with_leftover = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nEARLY"
+        for label, fail_200, fail_upstream, expect_exc in [
+            ("leftover_oserror", None, BrokenPipeError("boom"), False),
+            ("leftover_non_oserror", None, RuntimeError("boom"), True),
+            ("client_200_oserror", BrokenPipeError("boom"), None, False),
+            ("client_200_non_oserror", RuntimeError("boom"), None, True),
+        ]:
+            with self.subTest(case=label):
+                tmp = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, tmp, True)
+                proxy = AllowlistProxy(os.path.join(tmp, "p.sock"), ["example.com"])
+                fake_up = FakeUpstream(fail_send=fail_upstream)
+                fake_cli = FakeClient(req_with_leftover, fail_200=fail_200)
+                with mock.patch.object(proxy, "_connect_upstream_with_leftover", return_value=(fake_up, b"")):
+                    if expect_exc:
+                        with self.assertRaises(RuntimeError):
+                            proxy._handle(fake_cli)
+                    else:
+                        proxy._handle(fake_cli)
+                self.assertTrue(fake_up.closed, f"upstream leaked on {label}")
+
+    def test_upstream_early_bytes_forwarded(self):
+        upstream = socket.socket()
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        self.addCleanup(upstream.close)
+        port = upstream.getsockname()[1]
+
+        def serve():
+            conn, _ = upstream.accept()
+            try:
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    req += chunk
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\nEARLY_TLS_BYTES")
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sock_path = os.path.join(tmp, "p.sock")
+        proxy = AllowlistProxy(sock_path, ["example.com"], f"http://127.0.0.1:{port}")
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        for _ in range(100):
+            if os.path.exists(sock_path):
+                break
+            threading.Event().wait(0.02)
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(sock_path)
+        self.addCleanup(client.close)
+        client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        received = b""
+        while True:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+        header, sep, body = received.partition(b"\r\n\r\n")
+        self.assertEqual(sep, b"\r\n\r\n")
+        self.assertIn(b"200", header)
+        self.assertEqual(body, b"EARLY_TLS_BYTES")
+
+    def test_upstream_unterminated_oversized_response_rejected_and_closed(self):
+        upstream = socket.socket()
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        self.addCleanup(upstream.close)
+        port = upstream.getsockname()[1]
+
+        def serve():
+            conn, _ = upstream.accept()
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\nX: " + b"Z" * 20000)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        created = []
+        real_create_connection = blood_fetch.socket.create_connection
+
+        def spy_create_connection(*args, **kwargs):
+            s = real_create_connection(*args, **kwargs)
+            created.append(s)
+            return s
+
+        proxy = AllowlistProxy("/tmp/test.sock", ["example.com"], f"http://127.0.0.1:{port}")
+        with mock.patch.object(blood_fetch.socket, "create_connection", side_effect=spy_create_connection):
+            with self.assertRaises(OSError):
+                proxy._connect_upstream("example.com")
+        t.join(timeout=2)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].fileno(), -1)
+
+    def test_upstream_socket_closed_on_send_or_recv_failure(self):
+        class FailSock:
+            def __init__(self, fail_on):
+                self.fail_on = fail_on
+                self.closed = False
+
+            def sendall(self, data):
+                if self.fail_on == "sendall":
+                    raise OSError("send boom")
+
+            def recv(self, n):
+                if self.fail_on == "recv":
+                    raise OSError("recv boom")
+                return b""
+
+            def close(self):
+                self.closed = True
+
+        proxy = AllowlistProxy("/tmp/test.sock", ["example.com"], "http://127.0.0.1:3128")
+        for phase in ("sendall", "recv"):
+            with self.subTest(phase=phase):
+                fake = FailSock(phase)
+                with mock.patch.object(blood_fetch.socket, "create_connection", return_value=fake):
+                    with self.assertRaises(OSError):
+                        proxy._connect_upstream("example.com")
+                self.assertTrue(fake.closed)
+
+
+class TestRunDirCleanup(unittest.TestCase):
+    """Issue #4: run_dir cleanup must handle 000/0500 dirs without following symlinks."""
+
+    def _run_main_with_setup(self, setup_fn):
+        base = tempfile.mkdtemp(prefix="bb_cleanup_")
+        self.addCleanup(self._safe_rmtree, base)
+        run_dir = os.path.join(base, "run")
+        os.makedirs(run_dir, exist_ok=True)
+        fake_bin = os.path.join(base, "fake-bb")
+        with open(fake_bin, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(fake_bin, 0o755)
+        out_dir = os.path.join(base, "cwd")
+        os.makedirs(out_dir, exist_ok=True)
+
+        def fake_run(cmd, timeout=None):
+            with open(os.path.join(run_dir, "out", "o.md"), "w") as f:
+                f.write("ok\n")
+            setup_fn(run_dir, base)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        cwd = os.getcwd()
+        os.chdir(out_dir)
+        try:
+            with mock.patch.object(blood_fetch.tempfile, "mkdtemp", return_value=run_dir), \
+                 mock.patch.object(blood_fetch, "build_bwrap_cmd", return_value=[fake_bin]), \
+                 mock.patch.object(blood_fetch.subprocess, "run", side_effect=fake_run):
+                rc = main(["markdown", "https://example.com", "-o", "o.md", "--binary", fake_bin])
+        finally:
+            os.chdir(cwd)
+        return rc, run_dir, out_dir
+
+    @staticmethod
+    def _safe_rmtree(path):
+        stack = [path]
+        while stack:
+            cur = stack.pop()
+            try:
+                st = os.lstat(cur)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                os.chmod(cur, 0o700)
+                with os.scandir(cur) as it:
+                    for e in it:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+            except OSError:
+                pass
+        shutil.rmtree(path, ignore_errors=True)
+
+    def test_cleanup_000_empty_dir(self):
+        def setup(run_dir, _base):
+            d = os.path.join(run_dir, "out", "d000")
+            os.mkdir(d)
+            os.chmod(d, 0o000)
+
+        rc, run_dir, out_dir = self._run_main_with_setup(setup)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(run_dir))
+        self.assertTrue(os.path.exists(os.path.join(out_dir, "o.md")))
+
+    def test_cleanup_000_nonempty_dir(self):
+        def setup(run_dir, _base):
+            d = os.path.join(run_dir, "out", "d000")
+            os.mkdir(d)
+            with open(os.path.join(d, "f"), "w") as f:
+                f.write("x")
+            os.chmod(d, 0o000)
+
+        rc, run_dir, _out_dir = self._run_main_with_setup(setup)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(run_dir))
+
+    def test_cleanup_000_nested_dirs(self):
+        def setup(run_dir, _base):
+            a = os.path.join(run_dir, "home", "a")
+            b = os.path.join(a, "b")
+            c = os.path.join(b, "c")
+            os.makedirs(c)
+            with open(os.path.join(c, "leaf"), "w") as f:
+                f.write("x")
+            os.chmod(c, 0o000)
+            os.chmod(b, 0o000)
+            os.chmod(a, 0o000)
+
+        rc, run_dir, _out_dir = self._run_main_with_setup(setup)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(run_dir))
+
+    def test_cleanup_0500_dir_with_regular_file(self):
+        def setup(run_dir, _base):
+            ro = os.path.join(run_dir, "out", "ro")
+            os.mkdir(ro)
+            with open(os.path.join(ro, "f"), "w") as f:
+                f.write("x")
+            os.chmod(ro, 0o500)
+
+        rc, run_dir, _out_dir = self._run_main_with_setup(setup)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(run_dir))
+
+    def test_cleanup_0500_dir_external_file_symlink_not_chmodded(self):
+        ext_dir = tempfile.mkdtemp(prefix="bb_ext_")
+        ext_file = os.path.join(ext_dir, "secret")
+        with open(ext_file, "w") as f:
+            f.write("host-secret")
+        os.chmod(ext_file, 0o400)
+        self.addCleanup(shutil.rmtree, ext_dir, True)
+
+        def setup(run_dir, _base):
+            ro = os.path.join(run_dir, "out", "ro")
+            os.mkdir(ro)
+            os.symlink(ext_file, os.path.join(ro, "link"))
+            os.chmod(ro, 0o500)
+
+        rc, run_dir, _out_dir = self._run_main_with_setup(setup)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(run_dir))
+        self.assertEqual(stat.S_IMODE(os.lstat(ext_file).st_mode), 0o400)
+
+    def test_cleanup_0500_dir_external_dir_symlink_not_chmodded(self):
+        ext_dir = tempfile.mkdtemp(prefix="bb_extdir_")
+        target_dir = os.path.join(ext_dir, "protected")
+        os.mkdir(target_dir)
+        os.chmod(target_dir, 0o500)
+        self.addCleanup(self._safe_rmtree, ext_dir)
+
+        def setup(run_dir, _base):
+            ro = os.path.join(run_dir, "out", "ro")
+            os.mkdir(ro)
+            os.symlink(target_dir, os.path.join(ro, "dirlink"))
+            os.chmod(ro, 0o500)
+
+        rc, run_dir, _out_dir = self._run_main_with_setup(setup)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(run_dir))
+        self.assertEqual(stat.S_IMODE(os.lstat(target_dir).st_mode), 0o500)
+
+
+class TestLogSanitization(unittest.TestCase):
+    def _start_proxy(self, allow):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sock_path = os.path.join(tmp, "p.sock")
+        proxy = AllowlistProxy(sock_path, allow)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        for _ in range(100):
+            if os.path.exists(sock_path):
+                break
+            threading.Event().wait(0.02)
+        return proxy, sock_path
+
+    def _assert_log_clean(self, proxy):
+        self.assertTrue(len(proxy.log) > 0)
+        for entry in proxy.log:
+            self.assertLessEqual(len(entry), 256, f"log entry too long: {len(entry)}")
+            self.assertNotIn("\r", entry)
+            self.assertNotIn("\n", entry)
+            self.assertNotIn("\x1b", entry)
+            for ch in entry:
+                code = ord(ch)
+                self.assertFalse(
+                    code <= 0x1F or 0x7F <= code <= 0x9F,
+                    f"control char U+{code:04X} found in log entry: {entry!r}",
+                )
+
+    def test_connect_port_injection_sanitized_and_rejected(self):
+        proxy, sock_path = self._start_proxy(["example.com"])
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(sock_path)
+        payload = "example.com:80\x1b[31m\nINJECTED"
+        client.sendall(f"CONNECT {payload} HTTP/1.1\r\nHost: example.com\r\n\r\n".encode("latin1"))
+        resp = client.recv(4096)
+        client.close()
+        self.assertIn(b"400", resp)
+        self._assert_log_clean(proxy)
+        self.assertTrue(any("invalid-port" in entry for entry in proxy.log))
+
+    def test_connect_oversized_port_rejected(self):
+        proxy, sock_path = self._start_proxy(["example.com"])
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(sock_path)
+        payload = "example.com:" + ("8" * 16000)
+        client.sendall(f"CONNECT {payload} HTTP/1.1\r\n\r\n".encode("ascii"))
+        resp = client.recv(4096)
+        client.close()
+        self.assertIn(b"400", resp)
+        self._assert_log_clean(proxy)
+
+    def test_proxy_log_sanitizes_exception_message_and_caps_length(self):
+        proxy, sock_path = self._start_proxy(["example.com"])
+
+        def fail_connect(host):
+            raise OSError("boom\r\n\x1b[31mINJECTED\x1b[0m\x7f\x85" + "X" * 1000)
+
+        proxy._connect_upstream_with_leftover = fail_connect
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(5)
+        client.connect(sock_path)
+        client.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        client.recv(4096)
+        client.close()
+        for _ in range(50):
+            if any(entry.startswith("error OSError:") for entry in proxy.log):
+                break
+            threading.Event().wait(0.02)
+        self._assert_log_clean(proxy)
+        self.assertTrue(any(entry.startswith("error OSError:") for entry in proxy.log))
+
+
+class TestLow34Fixes(unittest.TestCase):
+    def test_bwrap_cmd_mounts_only_ssl_certs(self):
+        cmd = build_bwrap_cmd("/tmp/bb", "/tmp/run", "markdown", "https://example.com", "o.md", 1000, [])
+        ro_binds = [
+            (cmd[i + 1], cmd[i + 2])
+            for i, tok in enumerate(cmd)
+            if tok == "--ro-bind" and i + 2 < len(cmd)
+        ]
+        self.assertIn(("/etc/ssl/certs", "/etc/ssl/certs"), ro_binds)
+        self.assertNotIn(("/etc/ssl", "/etc/ssl"), ro_binds)
+
+    @unittest.skipUnless(_bwrap_usable(), "usable bwrap/socat required")
+    def test_bwrap_runtime_ssl_private_hidden_and_ca_readable(self):
+        cmd = build_bwrap_cmd("/tmp/bb", "/tmp/run", "markdown", "https://example.com", "o.md", 1000, [])
+        ssl_args = []
+        for i, tok in enumerate(cmd):
+            if tok == "--ro-bind" and i + 2 < len(cmd) and cmd[i + 2].startswith("/etc/ssl"):
+                ssl_args.extend(cmd[i:i + 3])
+        probe = [
+            "bwrap",
+            "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+            "--setenv", "PATH", "/usr/bin:/bin",
+            "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/bin", "/bin",
+            *ssl_args,
+            "--tmpfs", "/proc", "--dev", "/dev",
+            "/bin/sh", "-c",
+            "python3 -c 'import os, ssl; "
+            "assert not os.path.exists(\"/etc/ssl/private\"), \"/etc/ssl/private exposed\"; "
+            "assert not os.path.exists(\"/etc/ssl/openssl.cnf\"), \"/etc/ssl/openssl.cnf exposed\"; "
+            "ctx = ssl.create_default_context(); "
+            "assert ctx.cert_store_stats()[\"x509_ca\"] > 0, \"no CAs loaded\"'",
+        ]
+        res = subprocess.run(probe, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_ci_workflow_enables_default_warnings(self):
+        wf_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".github", "workflows", "test.yml")
+        with open(wf_path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("-W default -m unittest discover -s tests -v", content)
+
 
 if __name__ == "__main__":
     unittest.main()
